@@ -1,0 +1,9 @@
+fastapi
+uvicorn
+aio-pika
+pydantic
+pydantic-settings
+python-multipart
+pytest
+pytest-asyncio
+pywhispercpp
