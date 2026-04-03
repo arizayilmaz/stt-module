@@ -2,8 +2,8 @@ import json
 
 import pytest
 
-from app.models.messages import InputAudioMessage, OutputTextMessage
 from app.core.debug_store import DebugEventStore
+from app.models.messages import InputAudioMessage, OutputTextMessage
 from app.rabbit.publisher import build_json_message_body, build_output_message_body
 from app.stt.base import SpeechToTextEngine
 from app.stt.service import SpeechToTextService
@@ -11,6 +11,9 @@ from app.stt.service import SpeechToTextService
 
 class StubSpeechToTextEngine(SpeechToTextEngine):
     async def preload(self) -> None:
+        return None
+
+    async def shutdown(self) -> None:
         return None
 
     async def transcribe(
@@ -86,24 +89,25 @@ def test_input_publish_body_contains_expected_json_payload() -> None:
     assert payload["audio_b64"] == "aGVsbG8="
 
 
-def test_debug_store_keeps_recent_output_payloads(tmp_path) -> None:
+def test_debug_store_keeps_recent_events(tmp_path) -> None:
     debug_store = DebugEventStore(
-        max_records=2,
+        max_records=3,
         storage_path=str(tmp_path / "debug_recent.json"),
     )
 
-    debug_store.add_output_publish(
-        OutputTextMessage(
+    debug_store.add_input_received(
+        InputAudioMessage(
             session_id="session-1",
             chunk_index=0,
-            text="one",
-            is_partial=True,
             is_final_chunk=False,
-            processing_ms=1.0,
+            audio_b64="aGVsbG8=",
+            audio_format="wav",
+            sample_rate=16000,
+            language="tr",
         ),
-        queue_name="stt.output",
+        queue_name="stt.input",
     )
-    debug_store.add_output_publish(
+    debug_store.add_transcription_success(
         OutputTextMessage(
             session_id="session-2",
             chunk_index=1,
@@ -114,7 +118,7 @@ def test_debug_store_keeps_recent_output_payloads(tmp_path) -> None:
         ),
         queue_name="stt.output",
     )
-    debug_store.add_output_publish(
+    debug_store.add_publish_success(
         OutputTextMessage(
             session_id="session-3",
             chunk_index=2,
@@ -128,6 +132,7 @@ def test_debug_store_keeps_recent_output_payloads(tmp_path) -> None:
 
     events = debug_store.recent()
 
-    assert len(events) == 2
-    assert events[0]["payload"]["session_id"] == "session-3"
-    assert events[1]["payload"]["session_id"] == "session-2"
+    assert len(events) == 3
+    assert events[0]["event_type"] == "publish_success"
+    assert events[1]["event_type"] == "transcription_success"
+    assert events[2]["event_type"] == "input_received"

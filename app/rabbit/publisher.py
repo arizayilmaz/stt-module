@@ -1,10 +1,11 @@
 import json
 from datetime import datetime, timezone
+from typing import Any
 
 from aio_pika import DeliveryMode, Message
 from pydantic import BaseModel
 
-from app.core.logging import get_logger
+from app.core.logging import get_logger, log_structured
 from app.models.messages import OutputTextMessage
 from app.rabbit.connection import RabbitConnectionManager
 from app.rabbit.topology import declare_queue
@@ -31,6 +32,7 @@ class RabbitPublisher:
         self,
         payload: BaseModel | dict,
         queue_name: str | None = None,
+        headers: dict[str, Any] | None = None,
     ) -> None:
         target_queue = queue_name or self.default_queue_name
         channel = await self.connection_manager.create_channel()
@@ -40,9 +42,45 @@ class RabbitPublisher:
                 body=build_json_message_body(payload),
                 content_type="application/json",
                 delivery_mode=DeliveryMode.PERSISTENT,
+                headers=headers or {},
+                timestamp=datetime.now(timezone.utc),
             )
             await channel.default_exchange.publish(message, routing_key=target_queue)
-            logger.info("Published message queue=%s", target_queue)
+            log_structured(
+                logger,
+                level=20,
+                event="message_published",
+                queue_name=target_queue,
+            )
+        finally:
+            await channel.close()
+
+    async def publish_bytes(
+        self,
+        body: bytes,
+        queue_name: str | None = None,
+        headers: dict[str, Any] | None = None,
+        content_type: str = "application/json",
+    ) -> None:
+        target_queue = queue_name or self.default_queue_name
+        channel = await self.connection_manager.create_channel()
+        try:
+            await declare_queue(channel, target_queue)
+            message = Message(
+                body=body,
+                content_type=content_type,
+                delivery_mode=DeliveryMode.PERSISTENT,
+                headers=headers or {},
+                timestamp=datetime.now(timezone.utc),
+            )
+            await channel.default_exchange.publish(message, routing_key=target_queue)
+            log_structured(
+                logger,
+                level=20,
+                event="message_published",
+                queue_name=target_queue,
+                mode="raw_bytes",
+            )
         finally:
             await channel.close()
 

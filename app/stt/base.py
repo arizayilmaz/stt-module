@@ -5,6 +5,9 @@ class SpeechToTextEngine(Protocol):
     async def preload(self) -> None:
         ...
 
+    async def shutdown(self) -> None:
+        ...
+
     async def transcribe(
         self,
         audio_bytes: bytes,

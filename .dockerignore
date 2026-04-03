@@ -1,0 +1,8 @@
+.git
+.gitignore
+.idea
+.pytest_cache
+.venv311
+__pycache__
+*.pyc
+debug_recent.json

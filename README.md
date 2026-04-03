@@ -1,92 +1,152 @@
 # STT Worker Module
 
-Bu proje queue tabanli bir STT yapisi sunar. API ve worker ayni kod tabanini paylasir ama ayri process olarak calisir. STT engine olarak `whisper.cpp` tabanli `pywhispercpp` kullanilir.
+Bu proje queue tabanli bir STT akisi sunar:
 
-## Runtime Ayrimi
+1. API veya test endpoint'i `stt.input` queue'suna ses mesaji yollar.
+2. Worker `stt.input` queue'sunu dinler.
+3. Worker `whisper.cpp` tabanli gercek STT yapar.
+4. Sonucu `stt.output` queue'suna text olarak publish eder.
+5. Basarili ve hatali olaylar `debug_recent.json` icinde tutulur.
 
-1. API app
-   FastAPI sadece `GET /health`, `GET /debug/recent` ve `POST /test/publish-audio` endpointlerini sunar.
-   Input queue'ya publish eder.
-   Consumer calistirmaz.
+## Hizli Baslangic
 
-2. STT worker
-   RabbitMQ input queue'yu dinler.
-   Startup'ta `whisper.cpp` modelini bir kez yukler.
-   Mesaj gelince `audio_b64` decode eder, gerekirse sesi normalize eder, transcript uretir, sonucu output queue'ya publish eder.
-   Publish edilen output payload'i ortak debug store'a yazar.
-
-## Mimari Akis
-
-1. Dis servis veya test endpoint'i `stt.input` queue'suna JSON mesaj publish eder.
-2. Worker bu queue'yu `prefetch_count=1` ile dinler.
-3. Worker mesaji dogrular ve `audio_b64` alanini decode eder.
-4. STT service WAV sesi 16 kHz mono PCM'e normalize eder. WAV disi formatlarda `ffmpeg` kullanir.
-5. STT service `whisper.cpp` ile transcript uretir.
-6. Sonuc `stt.output` queue'suna publish edilir.
-7. Son output payload `debug_recent.json` icinde tutulur.
-
-## Kurulum
+Tek komut:
 
 ```bash
-.venv311\Scripts\activate
-pip install -r requirements.txt
+docker compose up --build
 ```
 
-Windows PowerShell icin aktivasyon komutu:
+Docker image build sirasinda resmi `whisper.cpp` kaynagindan `whisper-server` binary derlenir ve varsayilan `tiny` modeli image icine indirilir.
 
-```powershell
-.\.venv311\Scripts\Activate.ps1
-```
+## Servisler ve Portlar
 
-`.env.example` dosyasini `.env` olarak kopyalayin ve gerekirse guncelleyin.
+- API: `http://localhost:8000`
+- Swagger UI: `http://localhost:8000/docs`
+- RabbitMQ AMQP: `localhost:5672`
+- RabbitMQ management UI: `http://localhost:15672`
 
-Bu proje `pywhispercpp` kullanir. Bu paket `whisper.cpp` backend'ini Python icinden kullanir. Varsayilan model `tiny` olup ilk worker startup'inda indirilebilir.
+RabbitMQ panel girisi:
 
-Resmi `whisper.cpp` kaynak: https://github.com/ggml-org/whisper.cpp
+- Kullanici: `guest`
+- Sifre: `guest`
 
-`wav` disi formatlari kullanacaksaniz sistemde `ffmpeg` bulunmalidir.
+## Docker Mimarisi
 
-## RabbitMQ Calistirma
+`docker-compose.yml` su servisleri ayaga kaldirir:
 
-```bash
-docker compose up -d
-```
+- `rabbitmq`
+- `api`
+- `worker`
 
-RabbitMQ AMQP portu: `5672`
+`api` ve `worker` ayni kod tabanini ve ayni `Dockerfile`'i kullanir, fakat farkli process/command ile calisir.
 
-RabbitMQ management UI: `http://localhost:15672`
-
-## API App Calistirma
-
-```bash
-python -m uvicorn app.main:app --reload
-```
-
-## Worker Calistirma
-
-```bash
-python -m app.worker
-```
-
-Worker hazir oldugunda su logu gorursunuz:
-
-```text
-WORKER READY - listening on stt.input
-```
-
-## STT Ayarlari
-
-- `STT_MODEL_NAME`: `tiny`, `base`, `small` gibi model adi
-- `STT_MODEL_PATH`: local ggml model dosyasi. Doluysa bu kullanilir
-- `WHISPER_CPP_THREADS`: transcribe thread sayisi
+RabbitMQ startup'i birkac saniye gecikebilir. Bu nedenle API ve worker ilk baglanti denemesinde cikmaz; `RABBIT_CONNECT_MAX_ATTEMPTS` ve `RABBIT_CONNECT_RETRY_DELAY_SECONDS` ile kontrollu sekilde tekrar dener.
 
 ## API Endpointleri
 
-- `GET /health`: API runtime durumu ve Rabbit baglantisi
-- `GET /debug/recent`: worker tarafindan yazilan son output payloadlar
-- `POST /test/publish-audio`: multipart audio dosyasini input queue'ya publish eder
+Uygulama tarafinda kullanilan endpointler:
 
-## Test Publish Ornegi
+- `GET /health`
+- `GET /debug/recent`
+- `POST /test/publish-audio`
+
+Swagger UI yalnizca test kolayligi icin aciktir.
+
+## Queue Topolojisi
+
+- Input queue: `stt.input`
+- Output queue: `stt.output`
+- Error queue: `stt.error`
+
+Tum queue'lar durable olarak declare edilir. Publish edilen mesajlar persistent olarak gonderilir. Worker `prefetch_count=1` ile calisir; gereksiz paralellik acilmaz.
+
+Config tarafinda queue isimleri birbirinden acikca ayridir:
+
+- `INPUT_QUEUE_NAME`
+- `OUTPUT_QUEUE_NAME`
+- `ERROR_QUEUE_NAME`
+
+## whisper.cpp Entegrasyonu
+
+Bu proje Python binding kullanmaz. Worker icinde resmi `whisper.cpp` `whisper-server` binary'si subprocess olarak baslatilir.
+
+Secilen net yaklasim:
+
+- Worker startup'ta binary path ve model path kontrol edilir.
+- Binary veya model yoksa worker fail-fast davranir.
+- Worker tek bir `whisper-server` subprocess'i acarak modeli bir kez yukler.
+- Her mesajda yeni model yuklenmez.
+- Her mesaj tek tek `/inference` endpoint'ine gonderilir.
+- Worker ayni anda tek transcription akisi yurutur.
+
+Varsayilan container path'leri:
+
+- Binary: `/opt/whisper.cpp/bin/whisper-server`
+- Model: `/opt/whisper.cpp/models/ggml-tiny.bin`
+
+Bu iki path env ile degistirilebilir:
+
+- `WHISPER_CPP_BINARY_PATH`
+- `STT_MODEL_PATH`
+
+Ilgili diger env'ler:
+
+- `WHISPER_CPP_SERVER_HOST`
+- `WHISPER_CPP_SERVER_PORT`
+- `WHISPER_CPP_INFERENCE_PATH`
+- `WHISPER_CPP_STARTUP_TIMEOUT_SECONDS`
+- `WHISPER_CPP_REQUEST_TIMEOUT_SECONDS`
+
+Docker image build sirasinda varsayilan tiny model image icine konur. Farkli model kullanmak isterseniz:
+
+1. Model dosyasini container icine mount edin veya image'a ekleyin.
+2. `STT_MODEL_PATH` env degerini yeni dosya yoluna cekin.
+3. Gerekirse `STT_MODEL_NAME` bilgisini dokumantasyon/izleme amaciyla guncelleyin.
+
+## Hata Davranisi
+
+Asagidaki durumlar acikca ele alinir:
+
+- bos ses dosyasi
+- 0 byte audio
+- `audio_b64` alani bos
+- `audio_b64` gecersiz
+- zorunlu alanlar eksik
+- decode hatasi
+- `whisper.cpp` transcription hatasi
+- publish hatasi
+
+Kurallar:
+
+- Invalid message `requeue` edilmez.
+- Invalid input ve kalici STT hatalari `stt.error` queue'suna structured payload olarak yazilir.
+- Transient transcription veya output publish hatalari icin mesaj sinirli sayida input queue'ya tekrar publish edilir.
+- Retry sayisi `MAX_TRANSIENT_RETRIES` ile sinirlanir.
+- Retry limiti asildiginda mesaj `stt.error` queue'suna gider.
+- `stt.error` publish'i bile hata verirse bu durum `publish_error` olarak debug kaydina yazilir.
+- Worker bos ses tespit ederse STT'yi cagrimadan mesaji reject eder.
+- Queue poison message yuzunden kilitlenmez.
+
+## Debug ve Gorunurluk
+
+`GET /debug/recent` son 100 olayi doner.
+
+Beklenen event tipleri:
+
+- `input_received`
+- `invalid_message`
+- `empty_audio`
+- `transcription_success`
+- `publish_success`
+- `publish_error`
+
+Gerekirse `transcription_error` ve `transient_retry_scheduled` gibi ek event'ler de gorulebilir.
+
+## Test Audio Gonderme
+
+`POST /test/publish-audio` `multipart/form-data` kabul eder. Bos dosya yuklenirse 4xx doner.
+
+Ornek `curl`:
 
 ```bash
 curl -X POST "http://127.0.0.1:8000/test/publish-audio" \
@@ -99,7 +159,18 @@ curl -X POST "http://127.0.0.1:8000/test/publish-audio" \
   -F "language=tr"
 ```
 
-## Ornek Output Mesaji
+Swagger UI uzerinden de ayni endpoint test edilebilir.
+
+## Output Queue Sonucunu Izleme
+
+RabbitMQ panelinde:
+
+1. `http://localhost:15672` adresine gidin.
+2. `Queues and Streams` ekranini acin.
+3. `stt.output` queue'sunu secin.
+4. `Get messages` ile result payload'larini inceleyin.
+
+Beklenen output payload'i:
 
 ```json
 {
@@ -113,10 +184,45 @@ curl -X POST "http://127.0.0.1:8000/test/publish-audio" \
 }
 ```
 
-## Notlar
+## Error Queue Kontrolu
 
-- API app consumer baslatmaz; `/docs`, `/health` ve `/debug/recent` rahat erisilebilir kalir.
-- Worker tarafinda ayni anda tek transcription calisir.
-- Invalid message `requeue=False` ile dusurulur.
-- Kalici isleme hatalari `requeue=False` ile dusurulur. Gecici hatalar yeniden denenir.
-- En sorunsuz giris formati `wav` dosyalaridir. WAV disi formatlar icin sistemde `ffmpeg` bulunmasi gerekir.
+Hatali mesajlari kontrol etmek icin RabbitMQ panelinde `stt.error` queue'sunu acin ve `Get messages` kullanin.
+
+Error queue payload'i; `session_id`, `chunk_index`, `error_type`, `error_message`, `event_type`, `source_queue`, `original_payload` ve `failed_at` alanlarini icerir.
+
+## Bos Ses Dosyasi Geldiginde Ne Olur
+
+- API tarafinda bos upload ise istek 4xx ile reddedilir.
+- Queue'ya bir sekilde bos veya 0-byte audio gelirse worker bunu `empty_audio` olarak isaretler.
+- Mesaj `stt.error` queue'suna yazilir.
+- Debug kaydi olusur.
+- Mesaj `requeue=False` ile queue'dan cikar.
+
+## Local Gelistirme
+
+`.env.example` dosyasini `.env` olarak kullanabilirsiniz. Lokal calisma icin:
+
+```powershell
+python -m venv .venv
+.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+docker compose up rabbitmq -d
+python -m uvicorn app.main:app --reload
+python -m app.worker
+```
+
+Notlar:
+
+- `wav` disi formatlar icin `ffmpeg` gerekir.
+- `whisper-server` worker tarafinda bir kez baslatilir; model startup'ta yuklenir.
+- Worker startup sirasinda binary/model yoksa servis bilerek hata verip durur; yari-calir halde beklemez.
+
+## Dosya Degisiklik Ozeti
+
+- `Dockerfile`: resmi `whisper.cpp` kaynagindan `whisper-server` build eden ve tiny modeli image icine koyan ortak image.
+- `docker-compose.yml`: `rabbitmq`, `api`, `worker` servisleri, volume ve healthcheck'ler.
+- `.env.example`: Docker ve local icin gerekli env degiskenleri.
+- `app/rabbit/*`: durable queue, persistent publish, invalid/transient ayrimi ve sinirli retry akisi.
+- `app/stt/*`: subprocess tabanli `whisper.cpp` server entegrasyonu, startup validation ve kontrollu transcription akisi.
+- `app/core/*`: structured log ve ortak debug event store.
+- `app/api/*`: health/debug/test endpointlerinin yeni queue ve log yapisina uyumu.

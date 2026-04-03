@@ -1,5 +1,3 @@
-version: "3.9"
-
 services:
   rabbitmq:
     image: rabbitmq:3-management
@@ -10,3 +8,56 @@ services:
     environment:
       RABBITMQ_DEFAULT_USER: guest
       RABBITMQ_DEFAULT_PASS: guest
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: stt-api
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env
+    environment:
+      RABBIT_URL: amqp://guest:guest@rabbitmq:5672/
+      RABBIT_MANAGEMENT_URL: http://localhost:15672
+      DEBUG_STORE_PATH: /data/debug_recent.json
+      STT_MODEL_PATH: /opt/whisper.cpp/models/ggml-tiny.bin
+      WHISPER_CPP_BINARY_PATH: /opt/whisper.cpp/bin/whisper-server
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    volumes:
+      - debug_data:/data
+
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: stt-worker
+    command: python -m app.worker
+    env_file:
+      - .env
+    environment:
+      RABBIT_URL: amqp://guest:guest@rabbitmq:5672/
+      RABBIT_MANAGEMENT_URL: http://rabbitmq:15672
+      DEBUG_STORE_PATH: /data/debug_recent.json
+      STT_MODEL_PATH: /opt/whisper.cpp/models/ggml-tiny.bin
+      WHISPER_CPP_BINARY_PATH: /opt/whisper.cpp/bin/whisper-server
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    volumes:
+      - debug_data:/data
+
+volumes:
+  rabbitmq_data:
+  debug_data:

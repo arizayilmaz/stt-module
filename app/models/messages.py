@@ -1,5 +1,6 @@
 import base64
 from datetime import datetime, timezone
+from typing import Any
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -32,3 +33,15 @@ class OutputTextMessage(BaseModel):
     is_final_chunk: bool
     processing_ms: float = Field(..., ge=0)
     published_at: datetime = Field(default_factory=utc_now)
+
+
+class ErrorQueueMessage(BaseModel):
+    session_id: str | None = None
+    chunk_index: int | None = Field(default=None, ge=0)
+    error_type: str = Field(..., min_length=1)
+    error_message: str = Field(..., min_length=1)
+    event_type: str = Field(..., min_length=1)
+    source_queue: str = Field(..., min_length=1)
+    original_payload: dict[str, Any] | None = None
+    raw_body: str | None = None
+    failed_at: datetime = Field(default_factory=utc_now)
