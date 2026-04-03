@@ -3,6 +3,12 @@ import time
 
 from app.models.messages import InputAudioMessage, OutputTextMessage
 from app.stt.base import SpeechToTextEngine
+from app.stt.errors import (
+    AudioDecodeError,
+    EmptyAudioError,
+    MissingAudioPayloadError,
+    UnsupportedAudioFormatError,
+)
 
 
 class SpeechToTextService:
@@ -12,9 +18,26 @@ class SpeechToTextService:
     async def preload(self) -> None:
         await self.engine.preload()
 
+    async def shutdown(self) -> None:
+        await self.engine.shutdown()
+
     async def process(self, message: InputAudioMessage) -> OutputTextMessage:
         started_at = time.perf_counter()
-        audio_bytes = base64.b64decode(message.audio_b64, validate=True)
+
+        if message.audio_format.strip().lower() != "wav":
+            raise UnsupportedAudioFormatError("Only wav audio_format is supported.")
+
+        if not message.audio_b64.strip():
+            raise MissingAudioPayloadError("audio_b64 is required.")
+
+        try:
+            audio_bytes = base64.b64decode(message.audio_b64, validate=True)
+        except ValueError as exc:
+            raise AudioDecodeError("audio_b64 is not valid base64.") from exc
+
+        if not audio_bytes:
+            raise EmptyAudioError("Audio payload is empty or 0 bytes.")
+
         text = await self.engine.transcribe(
             audio_bytes=audio_bytes,
             audio_format=message.audio_format,
