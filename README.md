@@ -1,228 +1,182 @@
-# STT Worker Module
+# STT gRPC Module
 
-Bu proje queue tabanli bir STT akisi sunar:
+Bu proje mobil uygulamalar icin hazirlanmis streaming STT servisidir. Ana iletisim katmani RabbitMQ veya HTTP degil, **bidirectional streaming gRPC**'dir.
 
-1. API veya test endpoint'i `stt.input` queue'suna ses mesaji yollar.
-2. Worker `stt.input` queue'sunu dinler.
-3. Worker `whisper.cpp` tabanli gercek STT yapar.
-4. Sonucu `stt.output` queue'suna text olarak publish eder.
-5. Basarili ve hatali olaylar `debug_recent.json` icinde tutulur.
+Mobil client ses chunk'larini raw bytes olarak yollar. Sunucu chunk'lari session bazli isler, `whisper.cpp` ile transcript uretir ve partial/final transcript event'lerini ayni gRPC stream uzerinden geri doner.
 
-## Hizli Baslangic
+## Mimari
 
-Tek komut:
+- `stt-grpc`: gRPC STT server ve yardimci health/debug HTTP endpointleri
+- `whisper.cpp`: container icinde `whisper-server` olarak calisir
+- FastAPI: sadece `GET /health` ve `GET /debug/recent` icin kullanilir
+- RabbitMQ: tamamen kaldirildi
+
+Ana portlar:
+
+- gRPC: `localhost:50051`
+- Debug HTTP: `http://localhost:8000`
+- Health: `http://localhost:8000/health`
+- Debug events: `http://localhost:8000/debug/recent`
+
+## Calistirma
 
 ```bash
 docker compose up --build
 ```
 
-Docker image build sirasinda resmi `whisper.cpp` kaynagindan `whisper-server` binary derlenir ve varsayilan `tiny` modeli image icine indirilir.
+Docker image build sirasinda resmi `whisper.cpp` kaynagindan `whisper-server` derlenir ve varsayilan `tiny` model image icine indirilir.
 
-## Servisler ve Portlar
+## Proto
 
-- API: `http://localhost:8000`
-- Swagger UI: `http://localhost:8000/docs`
-- RabbitMQ AMQP: `localhost:5672`
-- RabbitMQ management UI: `http://localhost:15672`
+Ana sozlesme `stt.proto` dosyasindadir.
 
-RabbitMQ panel girisi:
+Servisler:
 
-- Kullanici: `guest`
-- Sifre: `guest`
+```proto
+service SpeechToText {
+  rpc StreamRecognize(stream AudioChunk) returns (stream TranscriptEvent);
+  rpc Recognize(AudioChunk) returns (TranscriptEvent);
+}
+```
 
-## Docker Mimarisi
+`StreamRecognize` mobil canli konusma icin ana yoldur. `Recognize` tek parca ses dosyasi veya fallback kullanim icindir.
 
-`docker-compose.yml` su servisleri ayaga kaldirir:
+## Streaming RPC Akisi
 
-- `rabbitmq`
-- `api`
-- `worker`
+1. Mobil client `StreamRecognize` stream'i acar.
+2. Her ses parcasini `AudioChunk` olarak yollar.
+3. Tum chunk'lar ayni `session_id` ile gelmelidir.
+4. `chunk_index` artan sirada olmalidir.
+5. Sunucu her uygun chunk icin transcript event doner.
+6. `is_final_chunk=true` gelen chunk final transcript olarak isaretlenir ve stream kapanir.
+7. Client baglantiyi keserse session temizlenir ve `stream_closed` debug eventi yazilir.
 
-`api` ve `worker` ayni kod tabanini ve ayni `Dockerfile`'i kullanir, fakat farkli process/command ile calisir.
+`AudioChunk` alanlari:
 
-RabbitMQ startup'i birkac saniye gecikebilir. Bu nedenle API ve worker ilk baglanti denemesinde cikmaz; `RABBIT_CONNECT_MAX_ATTEMPTS` ve `RABBIT_CONNECT_RETRY_DELAY_SECONDS` ile kontrollu sekilde tekrar dener.
+- `session_id`
+- `chunk_index`
+- `is_final_chunk`
+- `audio_bytes`
+- `audio_format`
+- `sample_rate`
+- `language`
 
-## API Endpointleri
+`TranscriptEvent` alanlari:
 
-Uygulama tarafinda kullanilan endpointler:
+- `session_id`
+- `chunk_index`
+- `text`
+- `is_partial`
+- `is_final`
+- `processing_ms`
+- `error_code`
+- `error_message`
 
-- `GET /health`
-- `GET /debug/recent`
-- `POST /test/publish-audio`
+## Partial ve Final Farki
 
-Swagger UI yalnizca test kolayligi icin aciktir.
+- `is_partial=true`: Konusma devam ederken uretilen ara transcript.
+- `is_final=true`: Client son chunk'i yolladiginda uretilen final transcript.
+- Hata eventlerinde `text` bos olur, `error_code` ve `error_message` dolu gelir.
 
-## Queue Topolojisi
+Bu implementasyon her chunk'i dusuk gecikme icin sirali olarak isler. Mobil tarafta chunk boyutunu kucuk tutmak gecikmeyi azaltir, ama cok kucuk veya decode edilemeyen audio parcalari whisper tarafinda hata uretebilir.
 
-- Input queue: `stt.input`
-- Output queue: `stt.output`
-- Error queue: `stt.error`
+## Unary Fallback
 
-Tum queue'lar durable olarak declare edilir. Publish edilen mesajlar persistent olarak gonderilir. Worker `prefetch_count=1` ile calisir; gereksiz paralellik acilmaz.
+`Recognize` tek `AudioChunk` alir ve tek `TranscriptEvent` doner. Server bu istegi final transcript gibi isaretler. Mobil tarafta streaming desteklenmiyorsa veya kayit bittikten sonra tek dosya gonderilecekse kullanilabilir.
 
-Config tarafinda queue isimleri birbirinden acikca ayridir:
+## Hata Kodlari
 
-- `INPUT_QUEUE_NAME`
-- `OUTPUT_QUEUE_NAME`
-- `ERROR_QUEUE_NAME`
+Beklenen hata kodlari:
 
-## whisper.cpp Entegrasyonu
+- `INVALID_CHUNK`: Zorunlu alan eksik, chunk cok buyuk veya mesaj modeli gecersiz.
+- `SESSION_MISMATCH`: Ayni stream icinde farkli `session_id` geldi.
+- `OUT_OF_ORDER_CHUNK`: `chunk_index` artan sirada gelmedi.
+- `UNSUPPORTED_MEDIA_TYPE`: `audio_format` desteklenmiyor.
+- `EMPTY_AUDIO`: `audio_bytes` bos veya 0 byte.
+- `DECODE_ERROR`: Ses decode/normalize edilemedi.
+- `TRANSCRIPTION_ERROR`: whisper.cpp transcript uretemedi.
+- `TRANSIENT_PROCESSING_ERROR`: whisper.cpp gecici olarak ulasilamaz veya istek basarisiz.
+- `RESOURCE_EXHAUSTED`: Concurrency limiti dolu.
 
-Bu proje Python binding kullanmaz. Worker icinde resmi `whisper.cpp` `whisper-server` binary'si subprocess olarak baslatilir.
+Invalid chunk durumunda server hata event'i doner ve stream'i kontrollu kapatir.
 
-Secilen net yaklasim:
+## Timeout, Cancellation ve Backpressure
 
-- Worker startup'ta binary path ve model path kontrol edilir.
-- Binary veya model yoksa worker fail-fast davranir.
-- Worker tek bir `whisper-server` subprocess'i acarak modeli bir kez yukler.
-- Her mesajda yeni model yuklenmez.
-- Her mesaj tek tek `/inference` endpoint'ine gonderilir.
-- Worker ayni anda tek transcription akisi yurutur.
+- `MAX_CONCURRENT_STREAMS` ayni anda kac stream islenecegini sinirlar.
+- Limit doluysa server `RESOURCE_EXHAUSTED` event'i doner.
+- gRPC native flow control backpressure saglar; server chunk'lari ayni stream icinde sirali isler.
+- Client baglantiyi kapatirsa coroutine cancel edilir, session slot'u serbest birakilir.
+- `WHISPER_CPP_REQUEST_TIMEOUT_SECONDS` whisper inference timeout degeridir.
+- `WHISPER_CPP_STARTUP_TIMEOUT_SECONDS` whisper-server startup timeout degeridir.
 
-Varsayilan container path'leri:
+## Desteklenen Audio Formatlari
+
+Varsayilan:
+
+```text
+wav,mp3,m4a,webm,ogg,flac
+```
+
+`SUPPORTED_AUDIO_FORMATS` env degeri ile degistirilebilir. Bos audio chunk kabul edilmez. Desteklenmeyen formatlar acik hata event'i uretir.
+
+## whisper.cpp Davranisi
+
+- Python binding kullanilmaz.
+- `whisper-server` subprocess olarak baslatilir.
+- Binary ve model path startup sirasinda kontrol edilir.
+- Binary veya model yoksa servis fail-fast davranir.
+- Model her request'te yuklenmez; server process yasadigi surece model bellekte kalir.
+
+Varsayilan path'ler:
 
 - Binary: `/opt/whisper.cpp/bin/whisper-server`
 - Model: `/opt/whisper.cpp/models/ggml-tiny.bin`
 
-Bu iki path env ile degistirilebilir:
+Env ile degistirilebilir:
 
 - `WHISPER_CPP_BINARY_PATH`
 - `STT_MODEL_PATH`
-
-Ilgili diger env'ler:
-
 - `WHISPER_CPP_SERVER_HOST`
 - `WHISPER_CPP_SERVER_PORT`
 - `WHISPER_CPP_INFERENCE_PATH`
 - `WHISPER_CPP_STARTUP_TIMEOUT_SECONDS`
 - `WHISPER_CPP_REQUEST_TIMEOUT_SECONDS`
 
-Docker image build sirasinda varsayilan tiny model image icine konur. Farkli model kullanmak isterseniz:
+## Debug Events
 
-1. Model dosyasini container icine mount edin veya image'a ekleyin.
-2. `STT_MODEL_PATH` env degerini yeni dosya yoluna cekin.
-3. Gerekirse `STT_MODEL_NAME` bilgisini dokumantasyon/izleme amaciyla guncelleyin.
+Son 100 olay memory icinde tutulur ve `GET /debug/recent` ile gorulur.
 
-## Hata Davranisi
+Event tipleri:
 
-Asagidaki durumlar acikca ele alinir:
-
-- bos ses dosyasi
-- 0 byte audio
-- `audio_b64` alani bos
-- `audio_b64` gecersiz
-- zorunlu alanlar eksik
-- decode hatasi
-- `whisper.cpp` transcription hatasi
-- publish hatasi
-
-Kurallar:
-
-- Invalid message `requeue` edilmez.
-- Invalid input ve kalici STT hatalari `stt.error` queue'suna structured payload olarak yazilir.
-- Transient transcription veya output publish hatalari icin mesaj sinirli sayida input queue'ya tekrar publish edilir.
-- Retry sayisi `MAX_TRANSIENT_RETRIES` ile sinirlanir.
-- Retry limiti asildiginda mesaj `stt.error` queue'suna gider.
-- `stt.error` publish'i bile hata verirse bu durum `publish_error` olarak debug kaydina yazilir.
-- Worker bos ses tespit ederse STT'yi cagrimadan mesaji reject eder.
-- Queue poison message yuzunden kilitlenmez.
-
-## Debug ve Gorunurluk
-
-`GET /debug/recent` son 100 olayi doner.
-
-Beklenen event tipleri:
-
-- `input_received`
-- `invalid_message`
+- `stream_started`
+- `chunk_received`
+- `invalid_chunk`
 - `empty_audio`
-- `transcription_success`
-- `publish_success`
-- `publish_error`
-
-Gerekirse `transcription_error` ve `transient_retry_scheduled` gibi ek event'ler de gorulebilir.
-
-## Test Audio Gonderme
-
-`POST /test/publish-audio` `multipart/form-data` kabul eder. Bos dosya yuklenirse 4xx doner.
-
-Ornek `curl`:
-
-```bash
-curl -X POST "http://127.0.0.1:8000/test/publish-audio" \
-  -F "file=@sample.wav" \
-  -F "session_id=session-demo" \
-  -F "chunk_index=0" \
-  -F "is_final_chunk=true" \
-  -F "audio_format=wav" \
-  -F "sample_rate=16000" \
-  -F "language=tr"
-```
-
-Swagger UI uzerinden de ayni endpoint test edilebilir.
-
-## Output Queue Sonucunu Izleme
-
-RabbitMQ panelinde:
-
-1. `http://localhost:15672` adresine gidin.
-2. `Queues and Streams` ekranini acin.
-3. `stt.output` queue'sunu secin.
-4. `Get messages` ile result payload'larini inceleyin.
-
-Beklenen output payload'i:
-
-```json
-{
-  "session_id": "session-123",
-  "chunk_index": 0,
-  "text": "Merhaba dunya",
-  "is_partial": false,
-  "is_final_chunk": true,
-  "processing_ms": 184.23,
-  "published_at": "2026-03-29T12:00:00.000000+00:00"
-}
-```
-
-## Error Queue Kontrolu
-
-Hatali mesajlari kontrol etmek icin RabbitMQ panelinde `stt.error` queue'sunu acin ve `Get messages` kullanin.
-
-Error queue payload'i; `session_id`, `chunk_index`, `error_type`, `error_message`, `event_type`, `source_queue`, `original_payload` ve `failed_at` alanlarini icerir.
-
-## Bos Ses Dosyasi Geldiginde Ne Olur
-
-- API tarafinda bos upload ise istek 4xx ile reddedilir.
-- Queue'ya bir sekilde bos veya 0-byte audio gelirse worker bunu `empty_audio` olarak isaretler.
-- Mesaj `stt.error` queue'suna yazilir.
-- Debug kaydi olusur.
-- Mesaj `requeue=False` ile queue'dan cikar.
+- `transcription_partial`
+- `transcription_final`
+- `stream_closed`
+- `transcription_error`
 
 ## Local Gelistirme
-
-`.env.example` dosyasini `.env` olarak kullanabilirsiniz. Lokal calisma icin:
 
 ```powershell
 python -m venv .venv
 .venv\Scripts\Activate.ps1
 pip install -r requirements.txt
-docker compose up rabbitmq -d
-python -m uvicorn app.main:app --reload
-python -m app.worker
+python -m app.server
 ```
 
-Notlar:
+Lokal calistirmada `WHISPER_CPP_BINARY_PATH` ve `STT_MODEL_PATH` gercek dosyalari gostermelidir. Docker disinda bu dosyalar yoksa servis startup'ta fail-fast durur.
 
-- `wav` disi formatlar icin `ffmpeg` gerekir.
-- `whisper-server` worker tarafinda bir kez baslatilir; model startup'ta yuklenir.
-- Worker startup sirasinda binary/model yoksa servis bilerek hata verip durur; yari-calir halde beklemez.
+## Mobil Client Notlari
 
-## Dosya Degisiklik Ozeti
+- gRPC target: `localhost:50051` veya cihaz/emulator icin host makinenin IP adresi.
+- Her stream tek session temsil etmelidir.
+- Chunk'lari sirali `chunk_index` ile gonderin.
+- `audio_bytes` base64 degildir; direkt raw bytes alanidir.
+- Son chunk'ta `is_final_chunk=true` gonderin.
+- Hata event'i alindiginda stream'i kapatip yeni session baslatin.
 
-- `Dockerfile`: resmi `whisper.cpp` kaynagindan `whisper-server` build eden ve tiny modeli image icine koyan ortak image.
-- `docker-compose.yml`: `rabbitmq`, `api`, `worker` servisleri, volume ve healthcheck'ler.
-- `.env.example`: Docker ve local icin gerekli env degiskenleri.
-- `app/rabbit/*`: durable queue, persistent publish, invalid/transient ayrimi ve sinirli retry akisi.
-- `app/stt/*`: subprocess tabanli `whisper.cpp` server entegrasyonu, startup validation ve kontrollu transcription akisi.
-- `app/core/*`: structured log ve ortak debug event store.
-- `app/api/*`: health/debug/test endpointlerinin yeni queue ve log yapisina uyumu.
+## Eski RabbitMQ Mimarisi ile Fark
+
+Eski yapida API ses mesajini RabbitMQ `stt.input` queue'suna yaziyor, worker kuyruktan okuyup sonucu `stt.output` queue'suna publish ediyordu. Bu yeni yapida queue yok: mobil client server ile direkt gRPC stream aciyor, chunk'lar anlik isleniyor ve partial/final transcript ayni stream uzerinden geri donuyor.

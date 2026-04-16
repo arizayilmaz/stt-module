@@ -9,17 +9,16 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 
 class Settings(BaseSettings):
-    app_name: str = Field(default="stt-worker-module")
-    rabbit_url: str = Field(default="amqp://guest:guest@localhost:5672/")
-    rabbit_management_url: str = Field(default="http://localhost:15672")
-    rabbit_connect_max_attempts: int = Field(default=20, ge=1, le=120)
-    rabbit_connect_retry_delay_seconds: int = Field(default=3, ge=1, le=30)
-    input_queue_name: str = Field(default="stt.input")
-    output_queue_name: str = Field(default="stt.output")
-    error_queue_name: str = Field(default="stt.error")
-    prefetch_count: int = Field(default=1, ge=1)
+    app_name: str = Field(default="stt-grpc-module")
+    grpc_host: str = Field(default="0.0.0.0")
+    grpc_port: int = Field(default=50051, ge=1, le=65535)
+    http_host: str = Field(default="0.0.0.0")
+    http_port: int = Field(default=8000, ge=1, le=65535)
+    max_concurrent_streams: int = Field(default=8, ge=1, le=100)
+    stream_acquire_timeout_seconds: float = Field(default=1.0, gt=0, le=30)
+    max_chunk_bytes: int = Field(default=1024 * 1024, ge=1)
+    supported_audio_formats: str = Field(default="wav,mp3,m4a,webm,ogg,flac")
     debug_max_records: int = Field(default=100, ge=1, le=1000)
-    debug_store_path: str = Field(default=str(PROJECT_ROOT / "debug_recent.json"))
     stt_model_name: str = Field(default="tiny")
     stt_model_path: str = Field(default="/opt/whisper.cpp/models/ggml-tiny.bin")
     whisper_cpp_binary_path: str = Field(default="/opt/whisper.cpp/bin/whisper-server")
@@ -29,7 +28,14 @@ class Settings(BaseSettings):
     whisper_cpp_inference_path: str = Field(default="/inference")
     whisper_cpp_startup_timeout_seconds: int = Field(default=30, ge=1, le=300)
     whisper_cpp_request_timeout_seconds: int = Field(default=120, ge=1, le=900)
-    max_transient_retries: int = Field(default=2, ge=0, le=10)
+
+    @property
+    def supported_audio_format_set(self) -> set[str]:
+        return {
+            item.strip().lower()
+            for item in self.supported_audio_formats.split(",")
+            if item.strip()
+        }
 
     model_config = SettingsConfigDict(
         env_file=".env",

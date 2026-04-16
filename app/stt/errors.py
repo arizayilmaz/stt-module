@@ -37,7 +37,7 @@ class TranscriptionError(NonRetryableProcessingError):
 
 class TransientProcessingError(ProcessingError):
     error_type = "transient_processing_error"
-    event_type = "publish_error"
+    event_type = "transcription_error"
 
 
 class StartupValidationError(RuntimeError):

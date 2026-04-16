@@ -6,17 +6,14 @@ router = APIRouter(tags=["health"])
 @router.get("/health")
 async def get_health(request: Request) -> dict:
     settings = request.app.state.settings
-    rabbit_manager = request.app.state.rabbit_manager
 
     return {
         "service": settings.app_name,
-        "runtime": "api",
+        "runtime": "grpc-with-debug-http",
         "status": "ok",
-        "rabbit_connected": rabbit_manager.is_connected,
-        "input_queue": settings.input_queue_name,
-        "output_queue": settings.output_queue_name,
-        "error_queue": settings.error_queue_name,
-        "rabbit_management_url": settings.rabbit_management_url,
-        "prefetch_count": settings.prefetch_count,
+        "grpc_host": settings.grpc_host,
+        "grpc_port": settings.grpc_port,
+        "max_concurrent_streams": settings.max_concurrent_streams,
+        "supported_audio_formats": sorted(settings.supported_audio_format_set),
         "debug_max_records": settings.debug_max_records,
     }

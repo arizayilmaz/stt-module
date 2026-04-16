@@ -34,9 +34,17 @@ RUN pip install --no-cache-dir --upgrade pip \
 
 COPY --from=whisper-builder /opt/whisper.cpp /opt/whisper.cpp
 COPY app ./app
+COPY stt.proto ./stt.proto
 COPY .env.example ./.env.example
 COPY README.md ./README.md
 
+RUN python -m grpc_tools.protoc \
+    --proto_path=/app \
+    --python_out=/app/app/generated \
+    --grpc_python_out=/app/app/generated \
+    /app/stt.proto
+
+EXPOSE 50051
 EXPOSE 8000
 
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["python", "-m", "app.server"]

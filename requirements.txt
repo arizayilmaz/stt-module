@@ -1,6 +1,7 @@
 fastapi
 uvicorn
-aio-pika
+grpcio
+grpcio-tools
 pydantic
 pydantic-settings
 python-multipart
